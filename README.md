@@ -617,16 +617,22 @@ The Red Hat docs recommend this exact setup when dynamic storage is unavailable:
 **Steps**:
 
 ```bash
-# From your workstation, logged in as cluster-admin:
+# From your workstation, logged in as cluster-admin.
+#
+# Mode 1 — script mounts the share itself (share not yet mounted on the node):
 ./scripts/etcd-backup-nfs.sh <node_name> <nfs_server> <nfs_export_path> [mount_point] [retention_count]
+# luke example: NAS at 192.168.40.20 exporting /vcenter, keep newest 7
+./scripts/etcd-backup-nfs.sh control01.syangsao.net 192.168.40.20 /vcenter/backup/openshift/luke /mnt/etcd-backup 7
 
-# luke cluster example (NAS at 192.168.40.10, export /vol1/backup, keep 7):
-./scripts/etcd-backup-nfs.sh control01.syangsao.net 192.168.40.10 /vol1/backup /mnt/etcd-backup 7
+# Mode 2 — share is already mounted on the node (--local-dir):
+./scripts/etcd-backup-nfs.sh <node_name> --local-dir <absolute_path_on_node> [retention_count]
+# luke example: NAS export already mounted at /nas/backup/openshift/luke on control01
+./scripts/etcd-backup-nfs.sh control01.syangsao.net --local-dir /nas/backup/openshift/luke 7
 ```
 
 **What the script does**:
 1. Checks cluster-wide proxy config (warns if set)
-2. `oc debug --as-root node/<node>` → `chroot /host` → `mount -t nfs4 <server>:<export> <mount_point>`
+2. Ensures the target dir exists on the node — mode 1: `oc debug --as-root node/<node>` → `chroot /host` → `mount -t nfs4 <server>:<export> <mount_point>`; mode 2: verifies the pre-mounted path
 3. Runs `/usr/local/bin/cluster-backup.sh <mount_point>` — creates `snapshot_<ts>.db` and `static_kuberesources_<ts>.tar.gz` directly on the share
 4. Lists the resulting files
 5. Deletes backups beyond the retention count (newest kept), including paired static resource files
@@ -634,19 +640,19 @@ The Red Hat docs recommend this exact setup when dynamic storage is unavailable:
 **Schedule it with cron** (on your workstation, as the user with `oc` access):
 
 ```bash
-# crontab -e  — daily at 04:20, keep newest 7:
-20 4 * * * cd /path/to/openshift_etcd && ./scripts/etcd-backup-nfs.sh control01.syangsao.net 192.168.40.10 /vol1/backup /mnt/etcd-backup 7 >> ~/etcd-backup.log 2>&1
+# crontab -e  — daily at 04:20, keep newest 7 (mode 2 example):
+20 4 * * * cd /path/to/openshift_etcd && ./scripts/etcd-backup-nfs.sh control01.syangsao.net --local-dir /nas/backup/openshift/luke 7 >> ~/etcd-backup.log 2>&1
 ```
 
 **Verify from the NAS side**:
 
 ```bash
-ls -lh /vol1/backup/
+ls -lh /vcenter/backup/openshift/luke/   # or wherever the export lives on the NAS
 # snapshot_2026-11-18_042015.db              (e.g. 124 MB)
 # static_kuberesources_2026-11-18_042015.tar.gz  (e.g. 85 KB)
 ```
 
-**Unmount when done** (the script leaves the mount in place so you can re-run or inspect):
+**Unmount when done** (mode 1 only — the script leaves its mount in place so you can re-run or inspect):
 
 ```bash
 oc debug --as-root -q node/control01.syangsao.net -- chroot /host umount /mnt/etcd-backup

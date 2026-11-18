@@ -2,13 +2,18 @@
 # etcd-backup-nfs.sh - Back up OpenShift etcd and store the backup on an NFS share.
 #
 # Usage: ./etcd-backup-nfs.sh <node_name> <nfs_server> <nfs_export_path> [mount_point] [retention_count]
+#        ./etcd-backup-nfs.sh <node_name> --local-dir <absolute_path_on_node> [retention_count]
 #
 # Example (luke cluster, NAS export /vol1/backup):
 #   ./etcd-backup-nfs.sh control01.syangsao.net 192.168.40.10 /vol1/backup /mnt/etcd-backup 7
 #
+# Example (share already mounted on the node, e.g. /nas/backup/openshift/luke):
+#   ./etcd-backup-nfs.sh control01.syangsao.net --local-dir /nas/backup/openshift/luke 7
+#
 # What it does:
 #   1. Verifies the cluster-wide proxy configuration (warns if set).
-#   2. Mounts the NFS share on the control plane node as root (via oc debug --as-root).
+#   2. Ensures the NFS share is available at MOUNT_POINT on the control plane node
+#      (mounts it as root via oc debug --as-root, or verifies an existing local dir).
 #   3. Runs /usr/local/bin/cluster-backup.sh directly into the mounted export, so the
 #      snapshot and static pod resources land on the NFS share in one step - no scp needed.
 #   4. Verifies the two backup files (snapshot_*.db + static_kuberesources_*.tar.gz).
@@ -20,25 +25,42 @@
 #
 # Prerequisites:
 #   - oc CLI with cluster-admin access
-#   - NFS export reachable from the control plane node (port 2049)
-#   - The export must be writable by root on the client (no root_squash, or squash to a user you control)
+#   - NFS share reachable from the control plane node (port 2049), OR already mounted there (--local-dir)
+#   - The share must be writable by root on the client (no root_squash, or squash to a user you control)
 
 set -euo pipefail
 
 NODE="${1:?Usage: $0 <node_name> <nfs_server> <nfs_export_path> [mount_point] [retention_count]}"
-NFS_SERVER="${2:?Missing nfs_server}"
-NFS_EXPORT="${3:?Missing nfs_export_path (must start with /)}"
-MOUNT_POINT="${4:-/mnt/etcd-backup-$(basename "$NODE")}"
-RETENTION_COUNT="${5:-7}"
 
-if [[ ! "$NFS_EXPORT" =~ ^/ ]]; then
+NFS_SERVER=""
+NFS_EXPORT=""
+if [[ "${2:-}" == "--local-dir" ]]; then
+    # Share is already mounted on the node; use the local path directly.
+    MOUNT_POINT="${3:?Usage: $0 <node_name> --local-dir <absolute_path_on_node> [retention_count]}"
+    RETENTION_COUNT="${4:-7}"
+else
+    NFS_SERVER="${2:?Missing nfs_server (or --local-dir <path>)}"
+    NFS_EXPORT="${3:?Missing nfs_export_path (must start with /)}"
+    MOUNT_POINT="${4:-/mnt/etcd-backup-$(basename "$NODE")}"
+    RETENTION_COUNT="${5:-7}"
+fi
+
+if [[ ! "$MOUNT_POINT" =~ ^/ ]]; then
+    echo "ERROR: mount point must be an absolute path (e.g. /mnt/etcd-backup)" >&2
+    exit 1
+fi
+if [[ -n "$NFS_EXPORT" && ! "$NFS_EXPORT" =~ ^/ ]]; then
     echo "ERROR: nfs_export_path must be an absolute path (e.g. /vol1/backup)" >&2
     exit 1
 fi
 
 echo "=== OpenShift etcd Backup to NFS ==="
 echo "Node:          ${NODE}"
-echo "NFS server:    ${NFS_SERVER}:${NFS_EXPORT}"
+if [[ -n "$NFS_SERVER" ]]; then
+    echo "NFS server:    ${NFS_SERVER}:${NFS_EXPORT}"
+else
+    echo "Target:        already-mounted local dir (no mount step)"
+fi
 echo "Mount point:   ${MOUNT_POINT} (on node)"
 echo "Retention:     keep newest ${RETENTION_COUNT} backups"
 echo ""
@@ -57,9 +79,10 @@ remote() {
     oc debug --as-root -q "node/${NODE}" -- chroot /host bash -c "$script"
 }
 
-# [2/5] Mount the NFS share as root on the node
-echo "[2/5] Mounting ${NFS_SERVER}:${NFS_EXPORT} at ${MOUNT_POINT} on ${NODE}..."
-remote "set -e
+# [2/5] Ensure the target dir is available on the node (mount if needed)
+if [[ -n "$NFS_SERVER" ]]; then
+    echo "[2/5] Mounting ${NFS_SERVER}:${NFS_EXPORT} at ${MOUNT_POINT} on ${NODE}..."
+    remote "set -e
 mkdir -p '${MOUNT_POINT}'
 if mountpoint -q '${MOUNT_POINT}'; then
     echo '  already mounted'
@@ -68,6 +91,12 @@ else
     echo '  mounted'
 fi
 df -h '${MOUNT_POINT}'"
+else
+    echo "[2/5] Verifying pre-mounted dir ${MOUNT_POINT} on ${NODE}..."
+    remote "set -e
+[ -d '${MOUNT_POINT}' ] || { echo 'ERROR: ${MOUNT_POINT} does not exist on ${NODE}' >&2; exit 1; }
+df -h '${MOUNT_POINT}'"
+fi
 
 # [3/5] Run the backup directly into the mount
 echo "[3/5] Running cluster-backup.sh into ${MOUNT_POINT} on ${NODE}..."
@@ -99,6 +128,10 @@ ls -1t snapshot_*.db | sed 's/^/    /'"
 
 echo ""
 echo "=== Backup complete ==="
-echo "Backups are on ${NFS_SERVER}:${NFS_EXPORT} (mounted at ${MOUNT_POINT} on ${NODE})."
-echo "The mount is left in place; unmount when done:"
-echo "  oc debug --as-root -q node/${NODE} -- chroot /host umount ${MOUNT_POINT}"
+if [[ -n "$NFS_SERVER" ]]; then
+    echo "Backups are on ${NFS_SERVER}:${NFS_EXPORT} (mounted at ${MOUNT_POINT} on ${NODE})."
+    echo "The mount is left in place; unmount when done:"
+    echo "  oc debug --as-root -q node/${NODE} -- chroot /host umount ${MOUNT_POINT}"
+else
+    echo "Backups are in ${MOUNT_POINT} on ${NODE}."
+fi
