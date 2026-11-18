@@ -1,0 +1,74 @@
+# Automated recurring etcd backups to an NFS share (Technology Preview).
+#
+# Reference: https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html-single/etcd/index#creating-recurring-etcd-backups_etcd-backup
+#
+# The docs explicitly recommend NFS for this case: "If dynamically-provisioned storage is
+# unavailable, consider storing the backup data on an NFS share to make backup recovery more accessible."
+#
+# WARNING: Enabling TechPreviewNoUpgrade prevents minor version updates and CANNOT be
+# disabled. Do not use on production clusters (per Red Hat documentation).
+#
+# Apply order:
+#   1. oc apply -f manifests/featuregate-tech-preview.yaml   (one time; enables the Backup CRD)
+#   2. Wait for CRDs:     oc get crd | grep backup
+#      -> backups.config.openshift.io and etcdbackups.operator.openshift.io must appear
+#   3. Edit the NFS server/export below, then:
+#      oc apply -f manifests/nfs-etcd-backup.yaml
+
+---
+apiVersion: config.openshift.io/v1
+kind: FeatureGate
+metadata:
+  name: cluster
+spec:
+  featureSet: TechPreviewNoUpgrade
+
+---
+# PV backed by the NFS share. RWX so the backup cronjob pod can mount it from any node.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: etcd-backup-pv-nfs
+spec:
+  capacity:
+    storage: 100Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: etcd-backup-nfs
+  nfs:
+    # EDIT ME: your NAS / NFS server and export path
+    server: 192.168.40.10
+    path: /vol1/backup
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: etcd-backup-pvc
+  namespace: openshift-etcd
+spec:
+  accessModes:
+    - ReadWriteMany
+  volumeMode: Filesystem
+  resources:
+    requests:
+      storage: 100Gi
+  storageClassName: etcd-backup-nfs
+
+---
+# Recurring backup: daily at 04:20 UTC, keep the newest 5 backups.
+apiVersion: config.openshift.io/v1alpha1
+kind: Backup
+metadata:
+  name: etcd-recurring-backup
+spec:
+  etcd:
+    schedule: "20 4 * * *"
+    timeZone: "UTC"
+    pvcName: etcd-backup-pvc
+    retentionPolicy:
+      retentionType: RetentionNumber
+      retentionNumber:
+        maxNumberOfBackups: 5

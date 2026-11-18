@@ -600,6 +600,86 @@ oc create -f etcd-recurring-backup.yaml
 oc get cronjob -n openshift-etcd
 ```
 
+### Storing Backups on an NFS Share
+
+The Red Hat docs recommend this exact setup when dynamic storage is unavailable: *"consider storing the backup data on an NFS share to make backup recovery more accessible."* There are two supported ways, depending on whether you want manual or automated backups.
+
+> **Security note**: etcd snapshots contain all cluster state (secrets, tokens, TLS keys). If etcd encryption is enabled, the `static_kuberesources` file additionally contains the encryption keys — store it separately and protect both. Restrict NFS export access to control plane nodes only, and consider enabling Kerberos or IP-restricted exports on the NAS.
+
+#### Option A: One-shot backup script (no TechPreview needed)
+
+`scripts/etcd-backup-nfs.sh` mounts the NFS share on one control plane node as root and runs `/usr/local/bin/cluster-backup.sh` directly into the mount, so both files land on the share in one step (no `scp`). It also prunes old backups.
+
+**Prerequisites**:
+- NFS export reachable from the control plane node (port 2049), writable by root on the client
+- Example NAS export: `/vol1/backup` with `root_squash` off (or squashed to a user you control)
+
+**Steps**:
+
+```bash
+# From your workstation, logged in as cluster-admin:
+./scripts/etcd-backup-nfs.sh <node_name> <nfs_server> <nfs_export_path> [mount_point] [retention_count]
+
+# luke cluster example (NAS at 192.168.40.10, export /vol1/backup, keep 7):
+./scripts/etcd-backup-nfs.sh control01.syangsao.net 192.168.40.10 /vol1/backup /mnt/etcd-backup 7
+```
+
+**What the script does**:
+1. Checks cluster-wide proxy config (warns if set)
+2. `oc debug --as-root node/<node>` → `chroot /host` → `mount -t nfs4 <server>:<export> <mount_point>`
+3. Runs `/usr/local/bin/cluster-backup.sh <mount_point>` — creates `snapshot_<ts>.db` and `static_kuberesources_<ts>.tar.gz` directly on the share
+4. Lists the resulting files
+5. Deletes backups beyond the retention count (newest kept), including paired static resource files
+
+**Schedule it with cron** (on your workstation, as the user with `oc` access):
+
+```bash
+# crontab -e  — daily at 04:20, keep newest 7:
+20 4 * * * cd /path/to/openshift_etcd && ./scripts/etcd-backup-nfs.sh control01.syangsao.net 192.168.40.10 /vol1/backup /mnt/etcd-backup 7 >> ~/etcd-backup.log 2>&1
+```
+
+**Verify from the NAS side**:
+
+```bash
+ls -lh /vol1/backup/
+# snapshot_2026-11-18_042015.db              (e.g. 124 MB)
+# static_kuberesources_2026-11-18_042015.tar.gz  (e.g. 85 KB)
+```
+
+**Unmount when done** (the script leaves the mount in place so you can re-run or inspect):
+
+```bash
+oc debug --as-root -q node/control01.syangsao.net -- chroot /host umount /mnt/etcd-backup
+```
+
+#### Option B: Automated recurring backups via the Backup CR on an NFS PV (Technology Preview)
+
+Fully automated: the etcd operator runs a cron job that writes to a PVC backed by your NFS share, with built-in retention. Requires the `TechPreviewNoUpgrade` feature gate — **not for production** (see warning in the manifests file).
+
+All manifests are in [`manifests/nfs-etcd-backup.yaml`](manifests/nfs-etcd-backup.yaml): FeatureGate + PV (NFS) + PVC + recurring Backup CR.
+
+```bash
+# 1. Enable the feature gate (one time; blocks minor updates, cannot be disabled):
+oc apply -f manifests/nfs-etcd-backup.yaml --dry-run=client   # sanity check first
+oc apply -f manifests/nfs-etcd-backup.yaml
+
+# 2. Wait for the CRDs to appear:
+oc get crd | grep backup
+# backups.config.openshift.io
+# etcdbackups.operator.openshift.io
+
+# 3. Verify the cron job was created and runs:
+oc get cronjob -n openshift-etcd
+oc get pvc -n openshift-etcd          # etcd-backup-pvc should be Bound
+
+# 4. After a scheduled run (or force one by editing spec.etcd.schedule), check the share on the NAS:
+ls -lh /vol1/backup/
+```
+
+Default schedule in the manifest: daily at **04:20 UTC**, retention **5** backups (`RetentionNumber`). Edit `manifests/nfs-etcd-backup.yaml` to change the NFS server/export, schedule, or retention before applying.
+
+> **Known issue (per Red Hat docs)**: the operator may retain one backup more than configured; size-based retention can exceed the configured size by up to 10 GB.
+
 ---
 
 ## Known Issues & Lessons Learned (luke cluster testing, 2026-10-05)
@@ -799,6 +879,8 @@ oc get co etcd
 | Action | Command |
 |--------|---------|
 | Take etcd backup | `oc debug --as-root node/<node>` → `chroot /host` → `/usr/local/bin/cluster-backup.sh /home/core/assets/backup` |
+| Backup etcd to NFS share | `./scripts/etcd-backup-nfs.sh <node> <nfs_server> <export_path> [mount_point] [retention]` |
+| Automated backups to NFS (TechPreview) | `oc apply -f manifests/nfs-etcd-backup.yaml` |
 | Restore from backup | `sudo -E /usr/local/bin/cluster-restore.sh /home/core/assets/backup` |
 | Disable etcd on a node | `sudo -E /usr/local/bin/disable-etcd.sh` |
 | Restore quorum (no backup) | `sudo -E /usr/local/bin/quorum-restore.sh` |
