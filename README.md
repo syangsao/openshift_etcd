@@ -25,7 +25,10 @@ Step-by-step guide for backing up and restoring the OpenShift Container Platform
 ### Prerequisites
 
 - `cluster-admin` access via `oc` CLI
-- SSH access to control plane nodes (user `core`)
+- SSH access to control plane nodes (user `core`) — **optional for backup**:
+  `scripts/etcd-backup.sh` auto-detects transport and falls back to `oc debug`
+  (API/kubelet) when SSH is unreachable. SSH is still required for the manual
+  steps below and for restore (Part 2).
 - No cluster-wide proxy (if proxy is enabled, export `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` in the debug shell)
 
 ### Step 1: Verify Proxy Configuration
