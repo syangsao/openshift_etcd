@@ -883,93 +883,16 @@ oc get co etcd
 
 **Result** (verified on luke cluster, 2026-10-05): All 3 etcd members healthy (~9ms), all pods registered in API, etcd operator DEGRADED=False. The operator showed PROGRESSING=True as it rolled out a new etcd revision — this is normal post-recovery behavior and completes on its own.
 
-## Appendix: SSH-less Backup Test on leia Cluster (2026-12-08)
+## Test Results: SSH-less Backup on leia Cluster (2026-12-08)
 
-End-to-end run of `scripts/etcd-backup.sh` against a cluster where SSH to the
-control plane node is **not reachable**, exercising the `oc debug` (API/kubelet)
-fallback path.
+`scripts/etcd-backup.sh` was verified end-to-end against the leia cluster
+(OCP 4.22.8) with **no SSH access** to `leia-jnjbs-master-0`: the script fell
+back to `oc debug` (API/kubelet) and completed with exit code 0 in ~28 s.
+Snapshot and static-resources checksums matched between node and local copies;
+an independent sha256 recount and `tar -tzf` integrity check also passed.
 
-### Environment
-
-| Item | Value |
-|------|-------|
-| Cluster | leia — OCP 4.22.8, kube context `admin` |
-| Node | `leia-jnjbs-master-0` (Ready, control-plane,master; RHCOS 9.8.20260727-0, v1.35.6) |
-| SSH route | none — `core@leia-jnjbs-master-0` fails DNS resolution |
-| Workstation tools | `oc` (cluster-admin), `base64`, `sha256sum`, `tar` |
-
-### Step 0: Preflight
-
-```bash
-oc config current-context        # -> admin (points at the leia API)
-oc get node leia-jnjbs-master-0  # -> Ready, control-plane,master
-oc get clusterversion version -o jsonpath='{.status.desired.version}'  # -> 4.22.8
-
-# Confirm SSH is unreachable (this is what forces the oc-debug fallback):
-ssh -o BatchMode=yes -o ConnectTimeout=8 core@leia-jnjbs-master-0 true
-# ssh: Could not resolve hostname leia-jnjbs-master-0: Temporary failure in name resolution
-```
-
-### Step 1: Run the Backup Script
-
-```bash
-./scripts/etcd-backup.sh leia-jnjbs-master-0 /tmp/etcd-backup-leia-doc
-```
-
-What each step did during this run:
-
-| Script step | Action | Observed result |
-|---|---|---|
-| [1/6] | `oc get proxy cluster` | no proxy configured; no warning printed |
-| [2/6] | `mkdir -p` output dir | `/tmp/etcd-backup-leia-doc` created |
-| [3/6] | `oc debug --as-root node/leia-jnjbs-master-0 -q -- chroot /host /usr/local/bin/cluster-backup.sh /home/core/assets/backup` | `snapshot_2026-12-08_191228.db` + `static_kuberesources_2026-12-08_191228.tar.gz` created on the node; etcd reports revision 54048163, 5588 keys; cluster-backup.sh validates the snapshot itself |
-| [4/6] | SSH probe fails → transport = `oc debug`; lists `/host/home/core/assets/backup/` | sees all snapshots incl. the new one |
-| [5/6] | discover newest files (`ls <dir>/snapshot_*.db \| tail -1`, same for static); fetch each via `oc debug ... sh -c 'base64 <file>' \| base64 -d > <local>` | both files copied locally |
-| [6/6] | remote `sha256sum` (via oc debug) vs local `sha256sum` | `OK` for both files |
-
-Key output lines:
-
-```
-[4/6] Backup files on leia-jnjbs-master-0:
-  Transport: oc-debug (no SSH for core@leia-jnjbs-master-0; using API/kubelet)
-...
-[6/6] Verifying local backup files:
-  OK    snapshot_2026-12-08_191228.db  753a979295617118920072334982e69d0dbd1678fdbc402edeb8482d53b8c0c6
-  OK    static_kuberesources_2026-12-08_191228.tar.gz  0ce2202ed8f7969ed1ea7be5eae95b784cdc3e13d964dece51079e1bbf7ba3e4
-=== Backup complete ===
-```
-
-### Step 2: Independent Post-Run Verification (outside the script)
-
-```bash
-cd /tmp/etcd-backup-leia-doc
-
-# 1. Recompute checksums independently — must match the values printed by step 6:
-sha256sum snapshot_2026-12-08_191228.db static_kuberesources_2026-12-08_191228.tar.gz
-# 753a9792...  snapshot_2026-12-08_191228.db
-# 0ce2202e...  static_kuberesources_2026-12-08_191228.tar.gz
-
-# 2. Prove the static-resources archive is not truncated:
-tar -tzf static_kuberesources_2026-12-08_191228.tar.gz   # exit 0, full listing
-```
-
-Note: cluster-backup.sh logs `"totalSize":67006464` — that is etcd's logical data
-size metric, not the file size on disk (~64 MiB including bolt overhead). Do not
-compare the two as an integrity check; the SHA-256 comparison is the check.
-
-### Result
-
-| Check | Outcome |
-|-------|---------|
-| Script exit code | 0 |
-| Wall time | ~28 s (incl. snapshot creation) |
-| Transport selected | oc-debug (SSH hostname unresolvable) |
-| Snapshot checksum, node vs local | OK |
-| Static resources checksum, node vs local | OK |
-| Independent sha256 recount | matches step-6 values |
-| tar archive integrity | OK (exit 0) |
-
-**Result**: SSH-less backup verified working end-to-end on leia (OCP 4.22.8), 2026-12-08.
+Full commands, observed output, and verification detail:
+[LEIA-BACKUP-TEST-RESULTS.md](LEIA-BACKUP-TEST-RESULTS.md)
 
 ## Quick Reference
 
