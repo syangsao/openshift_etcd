@@ -4,7 +4,7 @@
 #
 # WARNING: This is DESTRUCTIVE. Only use on non-production clusters.
 # It simulates etcd failure on non-recovery nodes, then you manually
-# run the restore procedure (see README.md Part 2).
+# run the restore procedure (see docs/part-2-restore.md).
 #
 # Prerequisites:
 #   - oc CLI with cluster-admin access
@@ -83,4 +83,4 @@ echo ""
 echo "  5. Turn quorum guard back on:"
 echo "     oc patch etcd/cluster --type=merge -p '{\"spec\":{\"unsupportedConfigOverrides\":null}}'"
 echo ""
-echo "See README.md Part 2 for full details."
+echo "See docs/part-2-restore.md for full details."
