@@ -20,6 +20,27 @@ Step-by-step guide for backing up and restoring the OpenShift Container Platform
 
 ---
 
+## Quick Start
+
+**Back up** — one control plane node, one command from your workstation:
+
+```bash
+./scripts/etcd-backup.sh control01.syangsao.net ~/etcd-backup/$(date +%Y%m%d)
+```
+
+Manually instead: `oc debug --as-root node/<node>` → `chroot /host` → `/usr/local/bin/cluster-backup.sh /home/core/assets/backup` (**Part 1**). Recurring automated backups to an NFS share: **Part 6** + `manifests/nfs-etcd-backup.yaml`.
+
+**Restore** — destructive, last resort (**Part 2** has the full procedure):
+
+1. Open SSH sessions to **all** control plane nodes before starting.
+2. On every node: `sudo -E /usr/local/bin/disable-etcd.sh`
+3. Copy `snapshot_*.db` and `static_kuberesources_*.tar.gz` to the recovery host, then run: `sudo -E /usr/local/bin/cluster-restore.sh /home/core/assets/backup`
+4. Watch `oc adm wait-for-stable-cluster`, then toggle the quorum guard off/on (Part 2, Steps 7–9).
+
+Lost quorum with no backup? **Part 4** (`quorum-restore.sh`). Want to rehearse safely? **Part 3** simulates the failure on a non-production cluster.
+
+---
+
 ## Part 1: Backing Up etcd Data
 
 ### Prerequisites
